@@ -12,11 +12,11 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QLineEdit, QTableWidget, QTableWidgetItem,
     QTextEdit, QFileDialog, QMessageBox, QHeaderView, QSplitter,
-    QGroupBox, QAbstractItemView
+    QGroupBox, QAbstractItemView, QComboBox, QSizePolicy, QDialog
 )
 from PyQt5.QtSvg import QSvgWidget
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
-from PyQt5.QtGui import QFont
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QRectF
+from PyQt5.QtGui import QFont, QPainter, QColor, QBrush
 
 
 # ============================================================
@@ -101,9 +101,238 @@ class EngineAnalysisThread(QThread):
 
 
 # ============================================================
+# Редактор позиции: расстановка фигур на мини-доске
+# ============================================================
+class PositionEditor(QWidget):
+    """Мини-доска 8x8 для расстановки произвольных фигур.
+    Клик по клетке ставит выбранную фигуру, повторный клик той же
+    фигурой — убирает её. Клик другой фигурой — заменяет."""
+
+    PIECE_SYMBOLS = {
+        "P": "♙", "N": "♘", "B": "♗", "R": "♖", "Q": "♕", "K": "♔",
+        "p": "♟", "n": "♞", "b": "♝", "r": "♜", "q": "♛", "k": "♚",
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(400, 400)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.pieces = {}
+        self.selected_piece = "P"
+        self.cell = 50
+
+    def set_selected_piece(self, piece):
+        self.selected_piece = piece
+        self.update()
+
+    def clear(self):
+        self.pieces.clear()
+        self.update()
+
+    def _square_at(self, pos):
+        cell = self.cell
+        board_w = cell * 8
+        board_h = cell * 8
+        ox = (self.width() - board_w) // 2
+        oy = (self.height() - board_h) // 2
+        x = pos.x() - ox
+        y = pos.y() - oy
+        if x < 0 or y < 0 or x >= board_w or y >= board_h:
+            return None
+        file_idx = x // cell
+        rank_idx = 7 - (y // cell)
+        return int(file_idx), int(rank_idx)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        sq = self._square_at(event.pos())
+        if sq is None:
+            return
+        current = self.pieces.get(sq)
+        if current == self.selected_piece:
+            del self.pieces[sq]
+        else:
+            self.pieces[sq] = self.selected_piece
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        self.cell = min(self.width() // 8, self.height() // 8)
+        cell = self.cell
+        board_w = cell * 8
+        board_h = cell * 8
+        ox = (self.width() - board_w) // 2
+        oy = (self.height() - board_h) // 2
+
+        light = QColor("#f0d9b5")
+        dark = QColor("#b58863")
+        font = QFont("Segoe UI Symbol", max(12, int(cell * 0.6)))
+
+        for file_idx in range(8):
+            for rank_idx in range(8):
+                x = ox + file_idx * cell
+                y = oy + (7 - rank_idx) * cell
+                color = light if (file_idx + rank_idx) % 2 == 0 else dark
+                painter.fillRect(x, y, cell, cell, color)
+
+                if (file_idx, rank_idx) in self.pieces:
+                    painter.fillRect(
+                        x, y, cell, cell,
+                        QBrush(QColor(255, 215, 0, 90))
+                    )
+
+        painter.setPen(QColor("#333"))
+        painter.drawRect(ox, oy, board_w, board_h)
+
+        painter.setPen(QColor("#222"))
+        small = QFont("Arial", max(8, int(cell * 0.22)))
+        painter.setFont(small)
+        for i in range(8):
+            painter.drawText(
+                ox + i * cell + 2,
+                oy + board_h - 2,
+                chr(ord("a") + i)
+            )
+            painter.drawText(
+                ox + 2,
+                oy + i * cell + int(cell * 0.25),
+                str(8 - i)
+            )
+
+        painter.setFont(font)
+        for (file_idx, rank_idx), piece in self.pieces.items():
+            x = ox + file_idx * cell
+            y = oy + (7 - rank_idx) * cell
+            is_white = piece.isupper()
+            painter.setPen(QColor("#333") if is_white else QColor("#111"))
+            text = self.PIECE_SYMBOLS.get(piece, piece)
+            painter.drawText(
+                QRectF(x, y, cell, cell),
+                Qt.AlignCenter,
+                text
+            )
+
+    def as_requirements(self):
+        """Возвращает dict: square_index -> (piece_type, color)."""
+        result = {}
+        for (file_idx, rank_idx), sym in self.pieces.items():
+            square = chess.square(file_idx, rank_idx)
+            piece_type = chess.PIECE_SYMBOLS.index(sym.lower())
+            color = chess.WHITE if sym.isupper() else chess.BLACK
+            result[square] = (piece_type, color)
+        return result
+
+
+# ============================================================
+# Диалог-окно для расстановки позиции
+# ============================================================
+class PositionFilterDialog(QDialog):
+    """Отдельное окно для редактирования фильтра по позиции."""
+
+    def __init__(self, parent=None, initial_filter=None, initial_pieces=None):
+        super().__init__(parent)
+        self.setWindowTitle("Фильтр по позиции — расстановка фигур")
+        self.setMinimumSize(560, 640)
+        self.setModal(False)
+
+        self.result_filter = {}
+        self.result_pieces = {}
+
+        layout = QVBoxLayout(self)
+
+        info = QLabel(
+            "Расставьте фигуры, которые должны присутствовать на доске "
+            "ПЕРЕД искомым ходом.\n"
+            "Клик по клетке ставит выбранную фигуру; повторный клик той же "
+            "фигурой — убирает её."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        piece_bar = QHBoxLayout()
+        piece_bar.addWidget(QLabel("Фигура:"))
+        self.piece_selector = QComboBox()
+        self.piece_selector.addItems([
+            "♙ Белая пешка", "♘ Белый конь", "♗ Белый слон",
+            "♖ Белая ладья", "♕ Белый ферзь", "♔ Белый король",
+            "♟ Чёрная пешка", "♞ Чёрный конь", "♝ Чёрный слон",
+            "♜ Чёрная ладья", "♛ Чёрный ферзь", "♚ Чёрный король",
+        ])
+        self.piece_selector.currentIndexChanged.connect(self.on_piece_changed)
+        piece_bar.addWidget(self.piece_selector)
+        piece_bar.addStretch()
+        layout.addLayout(piece_bar)
+
+        self.editor = PositionEditor()
+        layout.addWidget(self.editor, stretch=1)
+
+        self.lbl_current = QLabel("Фигуры не заданы")
+        self.lbl_current.setWordWrap(True)
+        layout.addWidget(self.lbl_current)
+
+        btn_bar = QHBoxLayout()
+        self.btn_clear = QPushButton("🧹 Очистить")
+        self.btn_clear.clicked.connect(self.on_clear)
+        btn_bar.addWidget(self.btn_clear)
+        btn_bar.addStretch()
+
+        self.btn_apply = QPushButton("✔ Применить")
+        self.btn_apply.clicked.connect(self.on_apply)
+        btn_bar.addWidget(self.btn_apply)
+
+        self.btn_cancel = QPushButton("Отмена")
+        self.btn_cancel.clicked.connect(self.reject)
+        btn_bar.addWidget(self.btn_cancel)
+
+        layout.addLayout(btn_bar)
+
+        # Восстановление предыдущего состояния
+        if initial_pieces:
+            self.editor.pieces = dict(initial_pieces)
+            self.editor.update()
+        self._update_label()
+
+    PIECE_ORDER = ["P", "N", "B", "R", "Q", "K",
+                   "p", "n", "b", "r", "q", "k"]
+
+    def on_piece_changed(self, idx):
+        if 0 <= idx < len(self.PIECE_ORDER):
+            self.editor.set_selected_piece(self.PIECE_ORDER[idx])
+
+    def on_clear(self):
+        self.editor.clear()
+        self._update_label()
+
+    def _update_label(self):
+        if not self.editor.pieces:
+            self.lbl_current.setText("Фигуры не заданы")
+            return
+        parts = []
+        for (file_idx, rank_idx), sym in sorted(
+            self.editor.pieces.items(),
+            key=lambda kv: (kv[0][1], kv[0][0])
+        ):
+            square_name = chess.square_name(chess.square(file_idx, rank_idx))
+            symbol = PositionEditor.PIECE_SYMBOLS.get(sym, sym)
+            parts.append(f"{symbol}{square_name}")
+        self.lbl_current.setText("Задано: " + ", ".join(parts))
+
+    def on_apply(self):
+        self.result_filter = self.editor.as_requirements()
+        self.result_pieces = dict(self.editor.pieces)
+        self.accept()
+
+
+# ============================================================
 # Основное окно
 # ============================================================
 class ChessPGNAnalyzerQt(QMainWindow):
+    PIECE_ORDER = ["P", "N", "B", "R", "Q", "K",
+                   "p", "n", "b", "r", "q", "k"]
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Chess PGN Analyzer (PyQt5)")
@@ -114,6 +343,8 @@ class ChessPGNAnalyzerQt(QMainWindow):
         self.analysis_data = {}
         self.current_fen = ""
         self.repertoire_colour = None
+        self.position_filter = {}
+        self.position_pieces = {}
 
         self.engine_path = self.find_stockfish()
         self.analysis_thread = None
@@ -176,6 +407,16 @@ class ChessPGNAnalyzerQt(QMainWindow):
         self.btn_search.clicked.connect(self.search_move)
         search_layout.addWidget(self.btn_search)
 
+        search_layout.addSpacing(20)
+        self.btn_position_filter = QPushButton("♟ Расстановка фигур...")
+        self.btn_position_filter.clicked.connect(self.open_position_filter_dialog)
+        search_layout.addWidget(self.btn_position_filter)
+
+        self.lbl_pos_filter = QLabel("Фигуры не заданы")
+        self.lbl_pos_filter.setStyleSheet("color: #444;")
+        search_layout.addWidget(self.lbl_pos_filter)
+
+        search_layout.addStretch()
         self.lbl_status = QLabel("Загрузите PGN")
         search_layout.addWidget(self.lbl_status)
         main_layout.addWidget(search_group)
@@ -230,7 +471,7 @@ class ChessPGNAnalyzerQt(QMainWindow):
         table_layout.addWidget(self.table)
         inner_splitter.addWidget(table_widget)
 
-        # Низ правой колонки: статистика во всю высоту
+        # Низ правой колонки: статистика
         stats_widget = QWidget()
         stats_layout = QVBoxLayout(stats_widget)
         stats_layout.setContentsMargins(0, 0, 0, 0)
@@ -240,19 +481,45 @@ class ChessPGNAnalyzerQt(QMainWindow):
 
         self.stats_text = QTextEdit()
         self.stats_text.setReadOnly(True)
-        # Убрали setMaximumHeight — теперь растягивается
         stats_layout.addWidget(self.stats_text)
         inner_splitter.addWidget(stats_widget)
 
-        # Пропорции: таблица 55%, статистика 45%
         inner_splitter.setSizes([550, 450])
 
         right_layout.addWidget(inner_splitter)
         outer_splitter.addWidget(right_widget)
 
-        # Пропорции: доска ~45%, правая колонка ~55%
         outer_splitter.setSizes([520, 760])
         main_layout.addWidget(outer_splitter, stretch=1)
+
+    # ---------- Работа с фильтром по позиции ----------
+
+    def open_position_filter_dialog(self):
+        dlg = PositionFilterDialog(
+            self,
+            initial_filter=self.position_filter,
+            initial_pieces=self.position_pieces
+        )
+        if dlg.exec_() == QDialog.Accepted:
+            self.position_filter = dlg.result_filter
+            self.position_pieces = dlg.result_pieces
+            self._update_position_filter_label()
+
+    def _update_position_filter_label(self):
+        if not self.position_pieces:
+            self.lbl_pos_filter.setText("Фигуры не заданы")
+            return
+        parts = []
+        for (file_idx, rank_idx), sym in sorted(
+            self.position_pieces.items(),
+            key=lambda kv: (kv[0][1], kv[0][0])
+        ):
+            square_name = chess.square_name(chess.square(file_idx, rank_idx))
+            symbol = PositionEditor.PIECE_SYMBOLS.get(sym, sym)
+            parts.append(f"{symbol}{square_name}")
+        self.lbl_pos_filter.setText("Задано: " + ", ".join(parts))
+
+    # ---------- Загрузка и поиск ----------
 
     def load_pgn(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -333,11 +600,23 @@ class ChessPGNAnalyzerQt(QMainWindow):
         self.fen_edit.clear()
         self.lbl_position.setText("Выберите совпадение")
 
+        pos_filter = self.position_filter
+
         for game_idx, game in enumerate(self.games, start=1):
             for board_before, move, node in iter_game_tree(game):
                 is_white_move = (board_before.turn == chess.WHITE)
                 if search_white is not None and is_white_move != search_white:
                     continue
+
+                if pos_filter:
+                    ok = True
+                    for sq, (ptype, pcolor) in pos_filter.items():
+                        piece = board_before.piece_at(sq)
+                        if piece is None or piece.piece_type != ptype or piece.color != pcolor:
+                            ok = False
+                            break
+                    if not ok:
+                        continue
 
                 try:
                     actual_san = board_before.san(move)
@@ -458,7 +737,6 @@ class ChessPGNAnalyzerQt(QMainWindow):
 
         THRESHOLD = 50
 
-        # Пул кандидатов: объединяем все ходы, предложенные движком хоть где-то
         pool = {}
         for idx, data in self.analysis_data.items():
             for cand in data["candidates"]:
@@ -559,7 +837,6 @@ class ChessPGNAnalyzerQt(QMainWindow):
                 f"В {best['missing']} позициях ход невозможен — нужен запасной вариант."
             )
 
-        # Запасной вариант для проблемных позиций
         if best["legal"] < best["total"] and best["missing_idxs"]:
             fallback_scored = []
             for san, info in pool.items():
