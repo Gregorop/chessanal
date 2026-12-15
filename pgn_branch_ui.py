@@ -246,17 +246,15 @@ class MainWindow(QMainWindow):
         moves_controls = QHBoxLayout()
         moves_controls.addWidget(QLabel("Фигура:"))
         self.move_piece_combo = QComboBox()
-        self.move_piece_combo.addItem("Все фигуры", "")
-        piece_names = {
-            "K": "Белый король", "Q": "Белый ферзь", "R": "Белая ладья",
-            "B": "Белый слон", "N": "Белый конь", "P": "Белая пешка",
-            "k": "Чёрный король", "q": "Чёрный ферзь", "r": "Чёрная ладья",
-            "b": "Чёрный слон", "n": "Чёрный конь", "p": "Чёрная пешка",
-        }
-        for symbol, name in piece_names.items():
-            self.move_piece_combo.addItem(name, symbol)
+        self._populate_move_piece_combo()
         self.move_piece_combo.currentIndexChanged.connect(self.refresh_move_dictionary)
         moves_controls.addWidget(self.move_piece_combo)
+        moves_controls.addWidget(QLabel("Поле отправления:"))
+        self.move_from_combo = QComboBox()
+        self.move_from_combo.addItem("Все поля", "")
+        self.move_from_combo.currentIndexChanged.connect(
+            lambda: self.refresh_move_dictionary(update_sources=False))
+        moves_controls.addWidget(self.move_from_combo)
         self.move_count_label = QLabel("Ходов: 0")
         moves_controls.addStretch()
         moves_controls.addWidget(self.move_count_label)
@@ -308,8 +306,31 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     #  Сторона / ориентация
     # ------------------------------------------------------------------ #
+    def _populate_move_piece_combo(self):
+        """В словаре показываем только фигуры выбранной стороны игрока."""
+        if not hasattr(self, "move_piece_combo"):
+            return
+        piece_names = (
+            [("K", "Король ♔"), ("Q", "Ферзь ♕"), ("R", "Ладья ♖"),
+             ("B", "Слон ♗"), ("N", "Конь ♘"), ("P", "Пешка ♙")]
+            if self.player_color == chess.WHITE else
+            [("k", "Король ♚"), ("q", "Ферзь ♛"), ("r", "Ладья ♜"),
+             ("b", "Слон ♝"), ("n", "Конь ♞"), ("p", "Пешка ♟")]
+        )
+        previous = self.move_piece_combo.currentData()
+        self.move_piece_combo.blockSignals(True)
+        self.move_piece_combo.clear()
+        self.move_piece_combo.addItem("Все фигуры моей стороны", "")
+        for symbol, name in piece_names:
+            self.move_piece_combo.addItem(name, symbol)
+        idx = self.move_piece_combo.findData(previous)
+        self.move_piece_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.move_piece_combo.blockSignals(False)
+
     def on_color_changed(self):
         self.player_color = self.color_combo.currentData()
+        self._populate_move_piece_combo()
+        self.refresh_move_dictionary()
         for board in (self.branch_board, self.start_board, self.target_board,
                       self.rev_start_board, self.rev_hit_board, self.move_board):
             board.set_orientation(self.player_color)
@@ -362,11 +383,40 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Загрузка PGN", message)
         self._set_status("Граф позиций построен в памяти.")
 
-    def refresh_move_dictionary(self):
+    def refresh_move_dictionary(self, update_sources=True):
         if not hasattr(self, "move_table"):
             return
         symbol = self.move_piece_combo.currentData()
-        self.move_dictionary_items = self.graph.get_move_dictionary(symbol)
+        if update_sources:
+            previous_from = self.move_from_combo.currentData()
+            source_items = [
+                item for item in self.graph.get_move_dictionary(symbol)
+                if item["piece"].isupper() == (self.player_color == chess.WHITE)
+            ]
+            sources = sorted({item["from"] for item in source_items})
+            self.move_from_combo.blockSignals(True)
+            self.move_from_combo.clear()
+            self.move_from_combo.addItem("Все поля", "")
+            for square in sources:
+                self.move_from_combo.addItem(square.upper(), square)
+            idx = self.move_from_combo.findData(previous_from)
+            self.move_from_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self.move_from_combo.blockSignals(False)
+        from_square = self.move_from_combo.currentData()
+        # Учитываем настройку «Моя сторона»: в словаре анализируются только
+        # ходы фигур игрока, а не всегда белых и не ходы обеих сторон сразу.
+        self.move_dictionary_items = [
+            item for item in self.graph.get_move_dictionary(symbol)
+            if (item["piece"].isupper() == (self.player_color == chess.WHITE))
+            and (not from_square or item["from"] == from_square)
+        ]
+        # При выборе конкретного поля оставляем только пункт назначения и частоту.
+        compact = bool(from_square)
+        self.move_table.setColumnHidden(0, compact)
+        self.move_table.setColumnHidden(1, compact)
+        self.move_table.setColumnHidden(3, compact)
+        self.move_table.setHorizontalHeaderLabels(
+            ["Фигура", "Откуда", "Куда", "Ход (SAN)", "Частота"])
         self.move_table.setRowCount(0)
         piece_names = {
             "K": "Король ♔", "Q": "Ферзь ♕", "R": "Ладья ♖",
@@ -389,9 +439,16 @@ class MainWindow(QMainWindow):
                 cell.setToolTip(value)
                 self.move_table.setItem(row, col, cell)
         self.move_table.resizeRowsToContents()
-        self.move_count_label.setText(
-            f"Разных ходов: {len(self.move_dictionary_items)} | "
-            f"Записанных исполнений: {sum(x['count'] for x in self.move_dictionary_items)}")
+        total = sum(x["count"] for x in self.move_dictionary_items)
+        if from_square:
+            piece_label = self.move_piece_combo.currentText()
+            self.move_count_label.setText(
+                f"{piece_label} с {from_square.upper()}: "
+                f"{len(self.move_dictionary_items)} полей назначения | {total} ходов")
+        else:
+            self.move_count_label.setText(
+                f"Разных ходов: {len(self.move_dictionary_items)} | "
+                f"Записанных исполнений: {total}")
         self.move_detail.clear()
         self.move_board.clear_position()
 
